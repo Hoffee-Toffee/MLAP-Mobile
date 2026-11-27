@@ -1,6 +1,8 @@
 package com.mlap
 
-import android.database.Cursor
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.media.MediaMetadataRetriever
 import android.provider.MediaStore
 import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReactApplicationContext
@@ -8,109 +10,132 @@ import com.facebook.react.bridge.ReactContextBaseJavaModule
 import com.facebook.react.bridge.ReactMethod
 import com.facebook.react.bridge.WritableNativeArray
 import com.facebook.react.bridge.WritableNativeMap
+import java.io.File
+import java.io.FileOutputStream
+import java.util.concurrent.Executors
 
+/**
+ * Reads the device's music library from MediaStore's audio table.
+ *
+ * Previously this queried MediaStore.Files with a folder-name filter ("Download",
+ * "Music", "Documents" — case-sensitive), which missed music elsewhere and
+ * included .mp4/.3gp videos. MediaStore.Audio with IS_MUSIC covers every audio
+ * file Android considers music (not ringtones, alarms, notifications or recordings).
+ */
 class MediaScannerModule(reactContext: ReactApplicationContext) : ReactContextBaseJavaModule(reactContext) {
 
-  override fun getName(): String {
-    return "MediaScanner"
-  }
+  private val artExecutor = Executors.newSingleThreadExecutor()
+
+  override fun getName(): String = "MediaScanner"
+
+  /** MediaStore's placeholder for a missing tag. */
+  private fun clean(value: String?): String? =
+    value?.takeIf { it.isNotBlank() && it != MediaStore.UNKNOWN_STRING }
 
   @ReactMethod
   fun getAll(promise: Promise) {
     try {
       val resolver = reactApplicationContext.contentResolver
-      val uri = MediaStore.Files.getContentUri("external")
       val projection = arrayOf(
-        MediaStore.Files.FileColumns._ID,
-        MediaStore.Files.FileColumns.TITLE,
-        MediaStore.Files.FileColumns.MIME_TYPE,
-        MediaStore.Files.FileColumns.DATA,
-        MediaStore.Files.FileColumns.DURATION,
-        MediaStore.Files.FileColumns.ARTIST,
-        MediaStore.Files.FileColumns.ALBUM
+        MediaStore.Audio.Media._ID,
+        MediaStore.Audio.Media.TITLE,
+        MediaStore.Audio.Media.ARTIST,
+        MediaStore.Audio.Media.ALBUM,
+        MediaStore.Audio.Media.ALBUM_ID,
+        MediaStore.Audio.Media.DURATION,
+        MediaStore.Audio.Media.TRACK,
+        MediaStore.Audio.Media.YEAR,
+        MediaStore.Audio.Media.DATA,
       )
-
-      // List of supported audio file extensions (must match JS)
-      val exts = listOf(
-        ".mp3", ".m4a", ".aac", ".wav", ".flac", ".ogg", ".opus", ".amr", ".3gp", ".mp4",
-        // ".wma", // (only some Android devices)
-        ".mid", ".midi", ".xmf", ".mxmf", ".rtttl", ".rtx", ".ota", ".imy"
-        // ".aiff", ".aif" // (only some devices)
-      )
-
-      // Build selection string to match audio MIME types or extensions
-      val audioMimeTypes = listOf(
-        "audio/mpeg", "audio/mp4", "audio/aac", "audio/x-wav", "audio/wav", "audio/flac", "audio/x-flac",
-        "audio/ogg", "audio/opus", "audio/amr", "audio/3gpp", "audio/mp4a-latm", "audio/x-ms-wma",
-        "audio/midi", "audio/x-midi", "audio/xmf", "audio/imelody"
-      )
-      val mimeSelection = audioMimeTypes.joinToString(" OR ") { "${MediaStore.Files.FileColumns.MIME_TYPE}='" + it + "'" }
-      val extSelection = exts.joinToString(" OR ") { "${MediaStore.Files.FileColumns.DATA} LIKE '%" + it + "'" }
-      val selection = "($mimeSelection) OR ($extSelection)"
-
-      val cursor: Cursor? = resolver.query(uri, projection, selection, null, null)
+      val selection = "${MediaStore.Audio.Media.IS_MUSIC} != 0"
       val arr = WritableNativeArray()
-      cursor?.use {
-        val idIdx = it.getColumnIndexOrThrow(MediaStore.Files.FileColumns._ID)
-        val titleIdx = it.getColumnIndexOrThrow(MediaStore.Files.FileColumns.TITLE)
-        val mimeIdx = it.getColumnIndexOrThrow(MediaStore.Files.FileColumns.MIME_TYPE)
-        val dataIdx = it.getColumnIndexOrThrow(MediaStore.Files.FileColumns.DATA)
-        val durationIdx = if (it.getColumnIndex(MediaStore.Files.FileColumns.DURATION) >= 0) it.getColumnIndex(MediaStore.Files.FileColumns.DURATION) else -1
-        val artistIdx = if (it.getColumnIndex(MediaStore.Files.FileColumns.ARTIST) >= 0) it.getColumnIndex(MediaStore.Files.FileColumns.ARTIST) else -1
-        val albumIdx = if (it.getColumnIndex(MediaStore.Files.FileColumns.ALBUM) >= 0) it.getColumnIndex(MediaStore.Files.FileColumns.ALBUM) else -1
-
-        while (it.moveToNext()) {
-          val path = it.getString(dataIdx)
-          // Only include files in Download, Music, or Documents folders
-          if (path != null && (path.contains("Download") || path.contains("Music") || path.contains("Documents"))) {
-            val map = WritableNativeMap()
-            map.putString("id", it.getString(idIdx))
-            map.putString("title", it.getString(titleIdx))
-            map.putString("artist", if (artistIdx >= 0) it.getString(artistIdx) else null)
-            map.putString("album", if (albumIdx >= 0) it.getString(albumIdx) else null)
-            if (durationIdx >= 0) map.putInt("duration", it.getInt(durationIdx))
-            map.putString("path", path)
-            map.putString("mimeType", it.getString(mimeIdx))
-            arr.pushMap(map)
+      resolver.query(
+        MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, projection, selection, null,
+        "${MediaStore.Audio.Media.TITLE} COLLATE NOCASE ASC",
+      )?.use { c ->
+        val idIdx = c.getColumnIndexOrThrow(MediaStore.Audio.Media._ID)
+        val titleIdx = c.getColumnIndexOrThrow(MediaStore.Audio.Media.TITLE)
+        val artistIdx = c.getColumnIndexOrThrow(MediaStore.Audio.Media.ARTIST)
+        val albumIdx = c.getColumnIndexOrThrow(MediaStore.Audio.Media.ALBUM)
+        val albumIdIdx = c.getColumnIndexOrThrow(MediaStore.Audio.Media.ALBUM_ID)
+        val durationIdx = c.getColumnIndexOrThrow(MediaStore.Audio.Media.DURATION)
+        val trackIdx = c.getColumnIndexOrThrow(MediaStore.Audio.Media.TRACK)
+        val yearIdx = c.getColumnIndexOrThrow(MediaStore.Audio.Media.YEAR)
+        val dataIdx = c.getColumnIndexOrThrow(MediaStore.Audio.Media.DATA)
+        while (c.moveToNext()) {
+          val path = c.getString(dataIdx) ?: continue
+          val map = WritableNativeMap()
+          map.putString("id", c.getLong(idIdx).toString())
+          map.putString("path", path)
+          map.putString("title", clean(c.getString(titleIdx)) ?: File(path).nameWithoutExtension)
+          map.putString("artist", clean(c.getString(artistIdx)))
+          var album = clean(c.getString(albumIdx))
+          // With no album tag, MediaStore uses the parent folder's name as the album.
+          if (album != null && album == File(path).parentFile?.name) album = null
+          map.putString("album", album)
+          map.putString("albumId", c.getLong(albumIdIdx).toString())
+          map.putDouble("duration", c.getLong(durationIdx).toDouble())
+          // TRACK is disc * 1000 + track number.
+          val track = c.getInt(trackIdx)
+          if (track > 0) {
+            map.putInt("trackNumber", track % 1000)
+            if (track >= 1000) map.putInt("discNumber", track / 1000)
           }
+          val year = c.getInt(yearIdx)
+          if (year > 0) map.putInt("year", year)
+          arr.pushMap(map)
         }
       }
+      promise.resolve(arr)
+    } catch (e: Exception) {
+      promise.reject("ERR_MEDIA_SCAN", e.message, e)
+    }
+  }
 
-      // Explicitly scan the Downloads folder for supported extensions if not already found
-      val foundPaths = mutableSetOf<String>()
-      for (i in 0 until arr.size()) {
-        val map = arr.getMap(i)
-        if (map != null && map.hasKey("path")) {
-          val path = map.getString("path")
-          if (path != null) foundPaths.add(path)
-        }
-      }
-
-      val downloadsPath = "/storage/emulated/0/Download"
-      val downloadsDir = java.io.File(downloadsPath)
-      if (downloadsDir.exists() && downloadsDir.isDirectory) {
-        val files = downloadsDir.listFiles()
-        if (files != null) {
-          for (file in files) {
-            val path = file.absolutePath
-            if (!foundPaths.contains(path) && exts.any { path.lowercase().endsWith(it) }) {
-              val map = WritableNativeMap()
-              map.putString("id", path)
-              map.putString("title", file.name)
-              map.putString("artist", null)
-              map.putString("album", null)
-              map.putInt("duration", 0)
-              map.putString("path", path)
-              map.putString("mimeType", null)
-              arr.pushMap(map)
+  /**
+   * Extracts a track's embedded artwork to a cached JPEG (one per album) and
+   * resolves with its file path, or null if the file has no artwork.
+   */
+  @ReactMethod
+  fun getArtwork(path: String, cacheKey: String, promise: Promise) {
+    artExecutor.execute {
+      try {
+        val dir = File(reactApplicationContext.cacheDir, "artwork").apply { mkdirs() }
+        val safeKey = cacheKey.replace(Regex("[^A-Za-z0-9_-]"), "_")
+        val out = File(dir, "$safeKey.jpg")
+        val none = File(dir, "$safeKey.none")
+        when {
+          out.exists() -> promise.resolve(out.absolutePath)
+          none.exists() -> promise.resolve(null)
+          else -> {
+            val retriever = MediaMetadataRetriever()
+            val bytes = try {
+              retriever.setDataSource(path)
+              retriever.embeddedPicture
+            } finally {
+              retriever.release()
+            }
+            val bitmap = bytes?.let { BitmapFactory.decodeByteArray(it, 0, it.size) }
+            if (bitmap == null) {
+              none.createNewFile()
+              promise.resolve(null)
+            } else {
+              val scaled = scaleDown(bitmap, 512)
+              FileOutputStream(out).use { scaled.compress(Bitmap.CompressFormat.JPEG, 88, it) }
+              promise.resolve(out.absolutePath)
             }
           }
         }
+      } catch (e: Exception) {
+        promise.resolve(null)
       }
-
-      promise.resolve(arr)
-    } catch (e: Exception) {
-      promise.reject("ERR_MEDIA_SCAN", e.message)
     }
+  }
+
+  private fun scaleDown(bitmap: Bitmap, maxSize: Int): Bitmap {
+    val largest = maxOf(bitmap.width, bitmap.height)
+    if (largest <= maxSize) return bitmap
+    val ratio = maxSize.toFloat() / largest
+    return Bitmap.createScaledBitmap(bitmap, (bitmap.width * ratio).toInt(), (bitmap.height * ratio).toInt(), true)
   }
 }

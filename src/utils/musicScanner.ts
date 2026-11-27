@@ -5,7 +5,7 @@ import RNFS from 'react-native-fs';
 let MusicFiles: any = null;
 try {
   MusicFiles = require('react-native-get-music-files');
-} catch (e) {
+} catch {
   // Not installed - we'll fall back to scanning the filesystem via RNFS
   MusicFiles = null;
 }
@@ -14,18 +14,24 @@ try {
 let NativeMediaScanner: any = null;
 try {
   NativeMediaScanner = require('react-native').NativeModules.MediaScanner;
-} catch (e) {
+} catch {
   NativeMediaScanner = null;
 }
 
 export type ScannedTrack = {
+  /** The file path (also used by saved queues and playlists to find the track). */
   id: string;
   title?: string;
   artist?: string;
   album?: string;
+  /** MediaStore album id: groups albums that share a name but are different albums. */
+  albumId?: string;
   duration?: number; // milliseconds
   path?: string;
-  picture?: string | null; // base64 or file path depending on platform
+  trackNumber?: number;
+  discNumber?: number;
+  year?: number;
+  picture?: string | null; // legacy; artwork now comes from utils/artwork
 };
 
 async function requestAndroidPermissions(): Promise<boolean> {
@@ -91,11 +97,15 @@ export async function scanMusic(): Promise<ScannedTrack[]> {
       const results = await NativeMediaScanner.getAll();
       const tracks: ScannedTrack[] = (results || []).map((t: any) => ({
         id: t.path?.toString() ?? t.id?.toString() ?? String(Math.random()),
-        title: t.title,
-        artist: t.artist,
-        album: t.album,
-        duration: t.duration,
+        title: t.title ?? undefined,
+        artist: t.artist ?? undefined,
+        album: t.album ?? undefined,
+        albumId: t.albumId ?? undefined,
+        duration: t.duration ?? undefined,
         path: t.path,
+        trackNumber: t.trackNumber ?? undefined,
+        discNumber: t.discNumber ?? undefined,
+        year: t.year ?? undefined,
       }));
 
       // dedupe
@@ -112,9 +122,6 @@ export async function scanMusic(): Promise<ScannedTrack[]> {
       console.log(
         `scanMusic (NativeMediaStore): found ${tracks.length} tracks, ${unique.length} unique`,
       );
-      console.log('scanMusic sample:', unique.slice(0, 5));
-      // log unique directories for NativeMediaScanner results
-      logUniqueDirs(unique, 'NativeMediaStore');
       return unique;
     } catch (err) {
       console.warn('scanMusic (NativeMediaStore) error', err);

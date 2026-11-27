@@ -1,8 +1,9 @@
-import React, { createContext, useContext, useState, useEffect } from 'react';
+import React, { createContext, useContext, useState, useEffect, useRef } from 'react';
 import { Platform, NativeModules, NativeEventEmitter } from 'react-native';
-import { usePerQueuePlayer } from './PerQueuePlayerContext';
+import { QueueId, usePerQueuePlayer } from './PerQueuePlayerContext';
+import { navigationRef } from '../navigation/AppNavigator';
 
-export type QueueId = 'queue1' | 'queue2' | 'queue3';
+export type { QueueId };
 
 interface MultiQueueContextProps {
   selectedQueue: QueueId;
@@ -11,39 +12,48 @@ interface MultiQueueContextProps {
 
 const MultiQueueContext = createContext<MultiQueueContextProps | undefined>(undefined);
 
+const QUEUE_FOR_NOTIFICATION: Record<number, QueueId> = { 1001: 'queue1', 1002: 'queue2', 1003: 'queue3' };
+
 export const MultiQueueProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [selectedQueue, setSelectedQueue] = useState<QueueId>('queue1');
-  const { play, pause, playNext, playPrevious, players } = usePerQueuePlayer();
+  const player = usePerQueuePlayer();
+  // Latest actions without re-subscribing the native listener on every render.
+  const playerRef = useRef(player);
+  playerRef.current = player;
 
+  // Buttons on each queue's now-playing notification / media session.
   useEffect(() => {
     if (Platform.OS !== 'android') return;
     const NPNotification = NativeModules.NowPlayingNotification;
     if (!NPNotification) return;
     const emitter = new NativeEventEmitter(NPNotification);
-    const queueIdForNotification: Record<number, QueueId> = { 1001: 'queue1', 1002: 'queue2', 1003: 'queue3' };
-    const sub = emitter.addListener('NowPlayingNotification', (event) => {
-      // Expect event to be { action: string, notificationId: number }
-      let action, notificationId;
-      if (typeof event === 'object' && event !== null) {
-        action = event.action;
-        notificationId = event.notificationId;
-      } else if (typeof event === 'string') {
-        // fallback: old style, ignore
-        return;
-      }
-      const queueId = queueIdForNotification[notificationId];
+    const sub = emitter.addListener('NowPlayingNotification', (event: any) => {
+      if (typeof event !== 'object' || event === null) return;
+      const queueId = QUEUE_FOR_NOTIFICATION[event.notificationId];
       if (!queueId) return;
-      if (!players[queueId]) return;
-      if (action === 'playpause') {
-        players[queueId].isPlaying ? pause(queueId) : play(queueId);
-      } else if (action === 'next') {
-        playNext(queueId);
-      } else if (action === 'previous') {
-        playPrevious(queueId);
+      const p = playerRef.current;
+      switch (event.action) {
+        case 'playpause':
+          p.togglePlay(queueId);
+          break;
+        case 'next':
+          p.playNext(queueId);
+          break;
+        case 'previous':
+          p.playPrevious(queueId);
+          break;
+        case 'seek':
+          if (typeof event.positionMs === 'number') p.seekTo(queueId, event.positionMs);
+          break;
+        case 'open':
+          // Notification body tapped: show that queue's Now Playing screen.
+          setSelectedQueue(queueId);
+          navigationRef.current?.navigate('NowPlaying' as never);
+          break;
       }
     });
     return () => sub.remove();
-  }, [play, pause, playNext, playPrevious, players]);
+  }, []);
 
   return (
     <MultiQueueContext.Provider value={{ selectedQueue, setSelectedQueue }}>

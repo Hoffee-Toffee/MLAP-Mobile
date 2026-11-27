@@ -1,37 +1,69 @@
-    // Expose static mediaSession for notification integration
 package com.mlap;
+
 import android.content.BroadcastReceiver;
-import android.util.Log;
-import android.media.AudioManager;
-import androidx.media.session.MediaButtonReceiver;
-import android.support.v4.media.session.MediaSessionCompat;
-import android.support.v4.media.session.PlaybackStateCompat;
-import android.os.Handler;
-import android.os.Looper;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
-import android.view.KeyEvent;
+import android.media.AudioAttributes;
+import android.media.AudioFocusRequest;
+import android.media.AudioManager;
 import android.os.Build;
-import androidx.core.content.ContextCompat;
+import android.util.Log;
+import android.view.KeyEvent;
 import androidx.annotation.NonNull;
+import androidx.core.content.ContextCompat;
 import com.facebook.react.bridge.ReactApplicationContext;
 import com.facebook.react.bridge.ReactContextBaseJavaModule;
 import com.facebook.react.bridge.ReactMethod;
 import com.facebook.react.modules.core.DeviceEventManagerModule;
+import java.lang.ref.WeakReference;
 
+/**
+ * App-wide playback signals, emitted to JS as "MediaButton" events:
+ *  - headset / Bluetooth keys: "playpause", "play", "pause", "next", "previous"
+ *    (keys arrive through the per-queue MediaSessions, see dispatchKey)
+ *  - "pause" when audio becomes noisy (headphones unplugged / BT disconnected)
+ *  - audio focus changes: "focus_loss", "focus_loss_transient", "focus_duck", "focus_gain"
+ *
+ * Audio focus is requested by JS when playback starts (requestAudioFocus) rather
+ * than when the app launches, so opening MLAP no longer stops other apps' audio.
+ */
 public class MediaButtonModule extends ReactContextBaseJavaModule {
-        // public static MediaSessionCompat mediaSessionInstance = null; // Removed duplicate
+    private static final String TAG = "MediaButtonModule";
+    private static WeakReference<MediaButtonModule> instanceRef = new WeakReference<>(null);
+
     private final ReactApplicationContext reactContext;
-    private BroadcastReceiver mediaButtonReceiver;
-    private MediaSessionCompat mediaSession;
-    public static MediaSessionCompat mediaSessionInstance = null;
+    private final AudioManager audioManager;
+    private BroadcastReceiver noisyReceiver;
+    private AudioFocusRequest focusRequest;
+    private boolean hasFocus = false;
+
+    private final AudioManager.OnAudioFocusChangeListener focusListener = focusChange -> {
+        Log.d(TAG, "Audio focus changed: " + focusChange);
+        switch (focusChange) {
+            case AudioManager.AUDIOFOCUS_GAIN:
+                hasFocus = true;
+                sendEvent("focus_gain");
+                break;
+            case AudioManager.AUDIOFOCUS_LOSS:
+                hasFocus = false;
+                sendEvent("focus_loss");
+                break;
+            case AudioManager.AUDIOFOCUS_LOSS_TRANSIENT:
+                sendEvent("focus_loss_transient");
+                break;
+            case AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK:
+                sendEvent("focus_duck");
+                break;
+        }
+    };
 
     public MediaButtonModule(ReactApplicationContext reactContext) {
         super(reactContext);
         this.reactContext = reactContext;
-        Log.d("MediaButtonModule", "MediaButtonModule instantiated and used");
-        registerMediaButtonReceiver();
+        this.audioManager = (AudioManager) reactContext.getSystemService(Context.AUDIO_SERVICE);
+        instanceRef = new WeakReference<>(this);
+        registerNoisyReceiver();
     }
 
     @NonNull
@@ -40,188 +72,98 @@ public class MediaButtonModule extends ReactContextBaseJavaModule {
         return "MediaButton";
     }
 
-    private void registerMediaButtonReceiver() {
-    mediaButtonReceiver = new BroadcastReceiver() {
+    /** Called by the per-queue MediaSessions for hardware media keys. Returns true if handled. */
+    static boolean dispatchKey(KeyEvent event) {
+        MediaButtonModule module = instanceRef.get();
+        if (module == null || event == null || event.getAction() != KeyEvent.ACTION_DOWN) return false;
+        String action = null;
+        switch (event.getKeyCode()) {
+            case KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE:
+            case KeyEvent.KEYCODE_HEADSETHOOK:
+                action = "playpause";
+                break;
+            case KeyEvent.KEYCODE_MEDIA_PLAY:
+                action = "play";
+                break;
+            case KeyEvent.KEYCODE_MEDIA_PAUSE:
+                action = "pause";
+                break;
+            case KeyEvent.KEYCODE_MEDIA_NEXT:
+                action = "next";
+                break;
+            case KeyEvent.KEYCODE_MEDIA_PREVIOUS:
+                action = "previous";
+                break;
+        }
+        if (action == null) return false;
+        module.sendEvent(action);
+        return true;
+    }
+
+    private void registerNoisyReceiver() {
+        noisyReceiver = new BroadcastReceiver() {
             @Override
             public void onReceive(Context context, Intent intent) {
-                Log.d("MediaButtonModule", "onReceive called: " + intent);
-                if (Intent.ACTION_MEDIA_BUTTON.equals(intent.getAction())) {
-                    Log.d("MediaButtonModule", "MEDIA_BUTTON intent received");
-                    KeyEvent event = intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT);
-                    if (event != null) {
-                        Log.d("MediaButtonModule", "KeyEvent: action=" + event.getAction() + ", code=" + event.getKeyCode());
-                    }
-                    if (event != null && event.getAction() == KeyEvent.ACTION_DOWN) {
-                        int keyCode = event.getKeyCode();
-                        String action = null;
-                        switch (keyCode) {
-                            case KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE:
-                                action = "playpause";
-                                break;
-                            case KeyEvent.KEYCODE_MEDIA_PLAY:
-                                action = "play";
-                                break;
-                            case KeyEvent.KEYCODE_MEDIA_PAUSE:
-                                action = "pause";
-                                break;
-                            case KeyEvent.KEYCODE_MEDIA_NEXT:
-                                action = "next";
-                                break;
-                            case KeyEvent.KEYCODE_MEDIA_PREVIOUS:
-                                action = "previous";
-                                break;
-                        }
-                        if (action != null) {
-                            Log.d("MediaButtonModule", "Sending JS event: " + action);
-                            sendEvent(action);
-                        }
-                    }
+                if (AudioManager.ACTION_AUDIO_BECOMING_NOISY.equals(intent.getAction())) {
+                    Log.d(TAG, "Audio becoming noisy: pausing");
+                    sendEvent("pause");
                 }
             }
         };
-        IntentFilter filter = new IntentFilter(Intent.ACTION_MEDIA_BUTTON);
-        filter.setPriority(IntentFilter.SYSTEM_HIGH_PRIORITY);
-        if (Build.VERSION.SDK_INT >= 33) {
-            ContextCompat.registerReceiver(
-                reactContext,
-                mediaButtonReceiver,
-                filter,
-                ContextCompat.RECEIVER_NOT_EXPORTED
-            );
-        } else {
-            reactContext.registerReceiver(mediaButtonReceiver, filter);
-        }
+        IntentFilter filter = new IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY);
+        // System broadcast, so it must be exported to be received.
+        ContextCompat.registerReceiver(reactContext, noisyReceiver, filter, ContextCompat.RECEIVER_EXPORTED);
+    }
 
-        // Register with AudioManager to receive media button events
-        try {
-            AudioManager audioManager = (AudioManager) reactContext.getSystemService(Context.AUDIO_SERVICE);
-            if (audioManager != null) {
-                audioManager.registerMediaButtonEventReceiver(
-                    new android.content.ComponentName(reactContext, com.mlap.MediaButtonReceiver.class)
-                );
-                Log.d("MediaButtonModule", "Registered with AudioManager for media button events");
-
-                // Request audio focus to ensure we receive media button events
-                int result = audioManager.requestAudioFocus(
-                    new AudioManager.OnAudioFocusChangeListener() {
-                        @Override
-                        public void onAudioFocusChange(int focusChange) {
-                            Log.d("MediaButtonModule", "Audio focus changed: " + focusChange);
-                        }
-                    },
-                    AudioManager.STREAM_MUSIC,
-                    AudioManager.AUDIOFOCUS_GAIN
-                );
-                if (result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
-                    Log.d("MediaButtonModule", "Audio focus granted");
-                } else {
-                    Log.w("MediaButtonModule", "Audio focus NOT granted");
-                }
-
-                // Create and activate a MediaSession to receive media button events on the main thread
-                try {
-                    Handler mainHandler = new Handler(Looper.getMainLooper());
-                    mainHandler.post(new Runnable() {
-                        @Override
-                        public void run() {
-                            try {
-                                mediaSession = new MediaSessionCompat(reactContext, "MLAPMediaSession");
-                                MediaButtonModule.mediaSessionInstance = mediaSession;
-                                mediaSession.setCallback(new MediaSessionCompat.Callback() {
-                                    @Override
-                                    public boolean onMediaButtonEvent(Intent mediaButtonIntent) {
-                                        Log.d("MediaButtonModule", "MediaSessionCompat onMediaButtonEvent: " + mediaButtonIntent);
-                                        if (mediaButtonIntent != null && Intent.ACTION_MEDIA_BUTTON.equals(mediaButtonIntent.getAction())) {
-                                            KeyEvent event = mediaButtonIntent.getParcelableExtra(Intent.EXTRA_KEY_EVENT);
-                                            if (event != null) {
-                                                Log.d("MediaButtonModule", "MediaSessionCompat KeyEvent: action=" + event.getAction() + ", code=" + event.getKeyCode());
-                                                if (event.getAction() == KeyEvent.ACTION_DOWN) {
-                                                    int keyCode = event.getKeyCode();
-                                                    String action = null;
-                                                    switch (keyCode) {
-                                                        case KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE:
-                                                            action = "playpause";
-                                                            break;
-                                                        case KeyEvent.KEYCODE_HEADSETHOOK:
-                                                            action = "playpause";
-                                                            break;
-                                                        case KeyEvent.KEYCODE_MEDIA_PLAY:
-                                                            action = "play";
-                                                            break;
-                                                        case KeyEvent.KEYCODE_MEDIA_PAUSE:
-                                                            action = "pause";
-                                                            break;
-                                                        case KeyEvent.KEYCODE_MEDIA_NEXT:
-                                                            action = "next";
-                                                            break;
-                                                        case KeyEvent.KEYCODE_MEDIA_PREVIOUS:
-                                                            action = "previous";
-                                                            break;
-                                                        default:
-                                                            Log.d("MediaButtonModule", "MediaSessionCompat unknown keyCode: " + keyCode);
-                                                            break;
-                                                    }
-                                                    Log.d("MediaButtonModule", "MediaSessionCompat action variable: " + action);
-                                                    if (action != null) {
-                                                        Log.d("MediaButtonModule", "MediaSessionCompat sending JS event: " + action);
-                                                        sendEvent(action);
-                                                    }
-                                                }
-                                            } else {
-                                                Log.d("MediaButtonModule", "MediaSessionCompat KeyEvent: null");
-                                            }
-                                        }
-                                        return true;
-                                    }
-                                });
-                                PlaybackStateCompat state = new PlaybackStateCompat.Builder()
-                                    .setActions(
-                                        PlaybackStateCompat.ACTION_PLAY |
-                                        PlaybackStateCompat.ACTION_PAUSE |
-                                        PlaybackStateCompat.ACTION_PLAY_PAUSE |
-                                        PlaybackStateCompat.ACTION_SKIP_TO_NEXT |
-                                        PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS
-                                    )
-                                    .setState(PlaybackStateCompat.STATE_PLAYING, 0, 1.0f)
-                                    .build();
-                                mediaSession.setPlaybackState(state);
-                                mediaSession.setActive(true);
-                                Log.d("MediaButtonModule", "MediaSessionCompat created and activated");
-                            } catch (Exception e) {
-                                Log.e("MediaButtonModule", "Failed to create/activate MediaSession (main thread)", e);
-                            }
-                        }
-                    });
-                } catch (Exception e) {
-                    Log.e("MediaButtonModule", "Failed to post MediaSession creation to main thread", e);
-                }
-            } else {
-                Log.w("MediaButtonModule", "AudioManager is null, cannot register media button event receiver");
+    @ReactMethod
+    public void requestAudioFocus() {
+        if (audioManager == null || hasFocus) return;
+        int result;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            if (focusRequest == null) {
+                focusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                    .setAudioAttributes(new AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                        .build())
+                    .setWillPauseWhenDucked(false)
+                    .setOnAudioFocusChangeListener(focusListener)
+                    .build();
             }
-        } catch (Exception e) {
-            Log.e("MediaButtonModule", "Failed to register with AudioManager", e);
+            result = audioManager.requestAudioFocus(focusRequest);
+        } else {
+            result = audioManager.requestAudioFocus(focusListener, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN);
         }
+        hasFocus = result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
+        Log.d(TAG, "requestAudioFocus granted=" + hasFocus);
+    }
+
+    @ReactMethod
+    public void abandonAudioFocus() {
+        if (audioManager == null || !hasFocus) return;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && focusRequest != null) {
+            audioManager.abandonAudioFocusRequest(focusRequest);
+        } else {
+            audioManager.abandonAudioFocus(focusListener);
+        }
+        hasFocus = false;
     }
 
     private void sendEvent(String action) {
+        if (!reactContext.hasActiveReactInstance()) return;
         reactContext
             .getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter.class)
             .emit("MediaButton", action);
     }
 
     @Override
-    public void onCatalystInstanceDestroy() {
-        super.onCatalystInstanceDestroy();
-        if (mediaButtonReceiver != null) {
-            reactContext.unregisterReceiver(mediaButtonReceiver);
-            mediaButtonReceiver = null;
+    public void invalidate() {
+        super.invalidate();
+        if (noisyReceiver != null) {
+            try { reactContext.unregisterReceiver(noisyReceiver); } catch (Exception ignored) {}
+            noisyReceiver = null;
         }
-
-        if (mediaSession != null) {
-            mediaSession.release();
-            mediaSession = null;
-            Log.d("MediaButtonModule", "MediaSession released");
-        }
+        abandonAudioFocus();
     }
 
     @ReactMethod
@@ -230,7 +172,7 @@ public class MediaButtonModule extends ReactContextBaseJavaModule {
     }
 
     @ReactMethod
-    public void removeListeners(Integer count) {
+    public void removeListeners(double count) {
         // Required for RN built-in Event Emitter
     }
 }

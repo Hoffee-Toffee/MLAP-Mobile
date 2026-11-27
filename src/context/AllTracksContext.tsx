@@ -21,7 +21,7 @@ export const AllTracksProvider = ({ children }: { children: ReactNode }) => {
     try {
       const found = await scanMusic();
       setTracks(found);
-    } catch (e) {
+    } catch {
       setError('Failed to scan music');
     } finally {
       setLoading(false);

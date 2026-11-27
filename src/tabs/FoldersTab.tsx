@@ -6,29 +6,11 @@ import { useTheme } from 'react-native-paper';
 import ListItem from '../components/ListItem';
 import { usePerQueuePlayer } from '../context/PerQueuePlayerContext';
 import { useMultiQueue } from '../context/MultiQueueContext';
+import { useTrackActions } from '../context/TrackActionsContext';
+import { useLibraryNav } from '../context/LibraryNavContext';
 import { StyleSheet } from 'react-native';
 
 type FoldersTabProps = { tracks: ScannedTrack[] };
-
-type FolderNode = {
-  [key: string]: FolderNode;
-} & { __tracks?: ScannedTrack[] };
-function getFolderTree(tracks: ScannedTrack[]): FolderNode {
-  const tree: FolderNode = {};
-  for (const t of tracks) {
-    if (!t.path) continue;
-    const parts = t.path.replace(/\\/g, '/').split('/');
-    let node: FolderNode = tree;
-    for (let i = 0; i < parts.length - 1; i++) {
-      const part = parts[i];
-      if (!node[part] || typeof node[part] !== 'object' || Array.isArray(node[part])) node[part] = {};
-      node = node[part] as FolderNode;
-    }
-    if (!node.__tracks) node.__tracks = [];
-    node.__tracks.push(t);
-  }
-  return tree;
-}
 
 function getCommonRoot(tracks: ScannedTrack[]): string[] {
   if (!tracks.length) return [];
@@ -51,8 +33,6 @@ const FoldersTab: React.FC<FoldersTabProps> = ({ tracks }) => {
   const commonRoot = useMemo(() => getCommonRoot(tracks), [tracks]);
   const [breadcrumb, setBreadcrumb] = useState<string[]>(commonRoot);
 
-  // Helper to get current folder path as string
-  const currentPath = breadcrumb.length ? breadcrumb.join('/') + '/' : '';
 
   // Get all folders and files in the current folder
   const entries = useMemo(() => {
@@ -82,10 +62,12 @@ const FoldersTab: React.FC<FoldersTabProps> = ({ tracks }) => {
     return [...folderEntries, ...fileEntries];
   }, [tracks, breadcrumb]);
 
-  // Count all tracks in a folder and its subfolders (recursive)
-  function countTracksInFolder(folderName: string) {
+  // All tracks in a folder and its subfolders, in path order
+  function tracksInFolder(folderName: string) {
     const folderPath = (breadcrumb.length ? breadcrumb.join('/') + '/' : '') + folderName + '/';
-    return tracks.filter(t => (t.path || '').replace(/\\/g, '/').startsWith(folderPath)).length;
+    return tracks
+      .filter(t => (t.path || '').replace(/\\/g, '/').startsWith(folderPath))
+      .sort((a, b) => (a.path ?? '').localeCompare(b.path ?? ''));
   }
 
 
@@ -114,8 +96,10 @@ const FoldersTab: React.FC<FoldersTabProps> = ({ tracks }) => {
     segments.push({ label: part, idx: commonRoot.length + idx });
   });
 
-  const { setQueue, playTrack } = usePerQueuePlayer();
+  const actions = useTrackActions();
+  const nav = useLibraryNav();
   const { selectedQueue } = useMultiQueue();
+  const currentId = usePerQueuePlayer().players[selectedQueue].currentTrack?.id;
   return (
     <View style={[styles.container, { backgroundColor: theme.colors.background }]}>
       <View>
@@ -150,17 +134,22 @@ const FoldersTab: React.FC<FoldersTabProps> = ({ tracks }) => {
             ? 'folder:' + (item as { type: 'folder'; name: string }).name
             : 'file:' + (item as { type: 'file'; track: ScannedTrack }).track.id
         }
-        renderItem={({ item, index }) => {
+        renderItem={({ item }) => {
           if (item.type === 'folder') {
             const folder = item as { type: 'folder'; name: string };
+            const folderTracks = tracksInFolder(folder.name);
             return (
               <ListItem
                 item={{
                   type: 'folder',
                   name: folder.name,
-                  count: countTracksInFolder(folder.name),
+                  count: folderTracks.length,
                   onPress: () => setBreadcrumb([...breadcrumb, folder.name]),
                 }}
+                onPlay={() => actions.playTracks(folderTracks, 0)}
+                onPlayNext={() => actions.playNext(folderTracks)}
+                onAddToQueue={() => actions.addToQueue(folderTracks)}
+                onAddToPlaylist={() => actions.addToPlaylist(folderTracks)}
                 textColor={theme.colors.onBackground}
                 backgroundColor={theme.colors.background}
               />
@@ -175,11 +164,14 @@ const FoldersTab: React.FC<FoldersTabProps> = ({ tracks }) => {
                 item={{
                   type: 'song',
                   track: file.track,
-                  onPress: () => {
-                    setQueue(selectedQueue, directFiles);
-                    playTrack(selectedQueue, file.track);
-                  },
+                  onPress: () => actions.playTracks(directFiles, directFiles.indexOf(file.track)),
                 }}
+                isCurrent={file.track.id === currentId}
+                onPlayNext={() => actions.playNext([file.track])}
+                onAddToQueue={() => actions.addToQueue([file.track])}
+                onAddToPlaylist={() => actions.addToPlaylist([file.track])}
+                onGoToAlbum={() => nav.goToAlbum(file.track)}
+                onGoToArtist={() => nav.goToArtist(file.track)}
                 textColor={theme.colors.onBackground}
                 backgroundColor={theme.colors.background}
               />

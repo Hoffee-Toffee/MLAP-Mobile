@@ -5,7 +5,7 @@
   <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" />
   <!-- Android 13+ (Tiramisu) permission for audio media -->
   <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
-  <!-- Permissions for TrackPlayer -->
+  <!-- Playback: keep CPU awake, foreground media service, now-playing notifications -->
   <uses-permission android:name="android.permission.WAKE_LOCK" />
   <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
   <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
@@ -32,6 +32,11 @@
             <category android:name="android.intent.category.LAUNCHER" />
         </intent-filter>
       </activity>
+      <!-- Keeps playback alive with the screen off while any queue is playing. -->
+      <service
+        android:name=".PlaybackService"
+        android:exported="false"
+        android:foregroundServiceType="mediaPlayback" />
       <receiver android:name="com.mlap.MediaButtonReceiver" android:exported="true">
         <intent-filter>
           <action android:name="android.intent.action.MEDIA_BUTTON" />
